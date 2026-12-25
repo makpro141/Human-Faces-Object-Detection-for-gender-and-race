@@ -1,0 +1,9 @@
+# Ignore large archives, datasets, and raw run folders
+*.zip
+*.tar.gz
+*.pt
+runs/
+datasets/
+__pycache__/
+*.pyc
+.DS_Store
