@@ -2,6 +2,7 @@
 *.zip
 *.tar.gz
 *.pt
+!models/*.pt
 runs/
 datasets/
 __pycache__/
