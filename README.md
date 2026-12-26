@@ -1,5 +1,7 @@
 # Human Faces Object Detection for Gender and Race
 
+🚀 **Live Interactive Dashboard:** [https://human-faces-object-detection-for-gender-and-race-axp8oba74jn3k.streamlit.app/]
+
 Object detection and demographic attribute classification benchmarking using **YOLOv8n**, **YOLOv8s**, **YOLO11s**, and **RT-DETR-L** on cross-checked FairFace datasets, paired with an interactive Streamlit dashboard powered by dual **RT-DETR-L** models.
 
 ## Dataset Construction & Fairness Strategy
