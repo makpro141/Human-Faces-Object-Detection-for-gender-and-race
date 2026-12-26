@@ -3,21 +3,22 @@ Human Face Gender & Race Object Detection Dashboard
 ===================================================
 A Streamlit deployment application powered by dual Ultralytics RT-DETR-L models
 trained on FairFace-derived datasets:
-  - Gender model: 2 classes (Male, Female)
-  - Race model:   4 classes (white, asian, black, latino hispanic)
+- Gender model: 2 classes (Male, Female)
+- Race model:   4 classes (white, asian, black, latino hispanic)
 
 Key design principles for students learning CV deployment:
-  1. Never train or silently download generic weights inside the web app.
-  2. Read and validate class mappings directly from each checkpoint's `model.names`.
-  3. Match the confirmed training/evaluation inference setup (RGB input, imgsz=640,
-     end-to-end RT-DETR outputs with no extra NMS assumptions).
-  4. Fuse dual-model boxes via greedy IoU matching (preferring the higher-mAP50-95
-     Gender RT-DETR-L box when matched, while preserving unmatched detections).
-  5. Separate live inference estimates from held-out test-set benchmark metrics.
+1. Never train or silently download generic weights inside the web app.
+2. Read and validate class mappings directly from each checkpoint's `model.names`.
+3. Match the confirmed training/evaluation inference setup (RGB input, imgsz=640,
+   end-to-end RT-DETR outputs with no extra NMS assumptions).
+4. Fuse dual-model boxes via greedy IoU matching (preferring the higher-mAP50-95
+   Gender RT-DETR-L box when matched, while preserving unmatched detections).
+5. Separate live inference estimates from held-out test-set benchmark metrics.
 """
 
 from __future__ import annotations
 
+import gc
 import io
 import time
 from dataclasses import dataclass, field
@@ -44,6 +45,9 @@ APP_DIR = Path(__file__).resolve().parent
 
 # Fixed inference image size confirmed during training and held-out evaluation.
 FIXED_IMGSZ = 640
+
+# Cap huge smartphone/camera uploads to protect cloud RAM without affecting imgsz=640 inference.
+MAX_WORKING_EDGE = 1280
 
 # Expected class sets validated directly against `model.names` after checkpoint load.
 EXPECTED_GENDER_CLASSES = {"male", "female"}
@@ -349,9 +353,8 @@ def load_rtdetr_model(
             ),
         )
 
-    # IMPORTANT: Confirm the local weight file exists BEFORE instantiating RTDETR().
-    # Calling RTDETR("rtdetr-l.pt") or passing a non-existent standard filename could
-    # trigger an unwanted download of generic COCO weights.
+    # Confirm local weight file exists BEFORE instantiating RTDETR() so generic weights
+    # are never silently downloaded.
     weight_path = resolve_existing_file(candidates)
     if weight_path is None:
         searched = ", ".join(str(p) for p in candidates)
@@ -375,7 +378,6 @@ def load_rtdetr_model(
             error_message=f"Failed to load {task_name} checkpoint `{weight_path}`: {exc}",
         )
 
-    # Validate checkpoint class mapping against the expected task classes.
     actual_normalized = {label.strip().lower() for label in class_names.values()}
     if len(class_names) != len(expected_classes) or actual_normalized != set(expected_classes):
         return ModelBundle(
@@ -483,25 +485,42 @@ def load_benchmark_csv(
 # ==============================================================================
 # 6. IMAGE DECODING, INFERENCE, AND GREEDY IoU BOX FUSION
 # ==============================================================================
-def decode_uploaded_image(file_bytes: bytes) -> Tuple[Optional[np.ndarray], Optional[str]]:
+def decode_uploaded_image(
+    file_bytes: bytes,
+    max_edge: int = MAX_WORKING_EDGE,
+) -> Tuple[Optional[np.ndarray], Optional[Tuple[int, int]], Optional[str]]:
     """
     Safely decode uploaded or camera-captured image bytes into an RGB uint8 NumPy array.
-    Applies EXIF orientation transposition so mobile portrait photos stay upright.
+    Applies EXIF orientation transposition so mobile portrait photos stay upright, and
+    proportionally downscales oversized images to keep cloud memory usage safe.
+    Returns `(image_rgb, (orig_w, orig_h), error_message)`.
     """
     if not file_bytes:
-        return None, "The supplied image file is empty."
+        return None, None, "The supplied image file is empty."
 
     try:
         pil_img = Image.open(io.BytesIO(file_bytes))
         pil_img = ImageOps.exif_transpose(pil_img).convert("RGB")
+        orig_w, orig_h = pil_img.size
+
+        # Downscale oversized phone photos (>1280px) to avoid cloud OOM during rendering;
+        # RT-DETR-L internally resizes to 640x640 regardless.
+        if max(orig_w, orig_h) > max_edge:
+            pil_img.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+
         image_rgb = np.ascontiguousarray(np.asarray(pil_img, dtype=np.uint8))
     except Exception as exc:  # noqa: BLE001
-        return None, f"Unable to decode image file: {exc}"
+        return None, None, f"Unable to decode image file: {exc}"
 
-    if image_rgb.ndim != 3 or image_rgb.shape[0] <= 0 or image_rgb.shape[1] <= 0 or image_rgb.shape[2] != 3:
-        return None, f"Invalid decoded image shape: {image_rgb.shape}. Expected non-empty RGB image."
+    if (
+        image_rgb.ndim != 3
+        or image_rgb.shape[0] <= 0
+        or image_rgb.shape[1] <= 0
+        or image_rgb.shape[2] != 3
+    ):
+        return None, None, f"Invalid decoded image shape: {image_rgb.shape}. Expected non-empty RGB image."
 
-    return image_rgb, None
+    return image_rgb, (orig_w, orig_h), None
 
 
 def run_single_rtdetr_inference(
@@ -512,10 +531,8 @@ def run_single_rtdetr_inference(
     """
     Run end-to-end RT-DETR-L inference at fixed imgsz=640.
 
-    Note on channel order:
-    Ultralytics treats a NumPy array passed directly to `.predict()` as OpenCV BGR,
-    whereas a `PIL.Image` in RGB mode is preserved as RGB. Passing `Image.fromarray(image_rgb)`
-    guarantees RGB input matching training/evaluation with zero Red-Blue channel swap.
+    Passing `Image.fromarray(image_rgb, mode="RGB")` guarantees RGB channel ordering
+    matching training/evaluation (whereas a raw NumPy array is treated by Ultralytics as BGR).
     """
     pil_rgb = Image.fromarray(image_rgb, mode="RGB")
     t0 = time.perf_counter()
@@ -544,7 +561,6 @@ def run_single_rtdetr_inference(
         y2 = float(np.clip(coords[3], 0.0, float(img_h)))
         if x2 <= x1 or y2 <= y1:
             continue
-        # Always look up the label dynamically from the validated checkpoint mapping.
         label = bundle.class_names.get(int(cls_id), f"class_{int(cls_id)}")
         detections.append(
             RawDetection(
@@ -587,10 +603,9 @@ def fuse_gender_and_race_detections(
 ) -> List[FusedFaceDetection]:
     """
     Match Gender and Race bounding boxes using greedy highest-IoU assignment:
-      - Matched pairs (IoU >= iou_threshold) adopt the Gender RT-DETR-L bounding box
-        because the Gender checkpoint achieved higher localization mAP50-95.
-      - Unmatched Gender-only and Race-only boxes are explicitly retained rather than
-        silently discarded, so users can inspect every detection transparently.
+    - Matched pairs (IoU >= iou_threshold) adopt the Gender RT-DETR-L bounding box
+      because the Gender checkpoint achieved higher localization mAP50-95.
+    - Unmatched Gender-only and Race-only boxes are explicitly retained.
     """
     candidate_pairs: List[Tuple[float, int, int]] = []
     for g_idx, g_det in enumerate(gender_dets):
@@ -599,7 +614,6 @@ def fuse_gender_and_race_detections(
             if iou >= iou_threshold:
                 candidate_pairs.append((iou, g_idx, r_idx))
 
-    # Sort descending by IoU for greedy 1-to-1 matching.
     candidate_pairs.sort(key=lambda item: item[0], reverse=True)
 
     matched_g: set[int] = set()
@@ -616,7 +630,7 @@ def fuse_gender_and_race_detections(
         fused.append(
             FusedFaceDetection(
                 face_index=0,
-                box=g_det.box,  # Prefer Gender RT-DETR-L box for matched pairs
+                box=g_det.box,
                 gender_label=g_det.label,
                 gender_conf=g_det.confidence,
                 race_label=r_det.label,
@@ -626,7 +640,6 @@ def fuse_gender_and_race_detections(
             )
         )
 
-    # Retain unmatched Gender detections
     for g_idx, g_det in enumerate(gender_dets):
         if g_idx not in matched_g:
             fused.append(
@@ -642,7 +655,6 @@ def fuse_gender_and_race_detections(
                 )
             )
 
-    # Retain unmatched Race detections
     for r_idx, r_det in enumerate(race_dets):
         if r_idx not in matched_r:
             fused.append(
@@ -658,7 +670,6 @@ def fuse_gender_and_race_detections(
                 )
             )
 
-    # Sort left-to-right (x1, then y1) so Face #1, #2, ... match reading order.
     fused.sort(key=lambda d: (d.box[0], d.box[1]))
     for idx, det in enumerate(fused, start=1):
         det.face_index = idx
@@ -706,7 +717,7 @@ def run_detection_pipeline(
     total_ms = gender_ms + race_ms
     fps = 1000.0 / total_ms if total_ms > 0.0 else 0.0
     now_local = datetime.now().astimezone()
-    raw_offset = now_local.strftime("%z")  # e.g., +0800 or +0000
+    raw_offset = now_local.strftime("%z")
     tz_label = f"UTC{raw_offset[:3]}:{raw_offset[3:]}" if len(raw_offset) == 5 else "UTC"
     timestamp_str = f"{now_local.strftime('%Y-%m-%d %H:%M:%S')} {tz_label}"
 
@@ -767,7 +778,6 @@ def annotate_image(
     canvas = image_rgb.copy()
     img_h, img_w = canvas.shape[:2]
 
-    # Scale stroke thickness and font size proportionally to image dimensions.
     base_scale = max(img_h, img_w) / 1000.0
     box_thickness = max(2, int(round(2.5 * base_scale)))
     font_scale = max(0.45, min(1.0, 0.55 * base_scale))
@@ -793,7 +803,6 @@ def annotate_image(
         pill_w = text_w + 2 * pad_x
         pill_h = text_h + baseline + 2 * pad_y
 
-        # Place label pill above box if room permits; otherwise anchor inside top edge.
         pill_x1 = max(0, min(x1, img_w - pill_w))
         if y1 - pill_h >= 0:
             pill_y1 = y1 - pill_h
@@ -948,13 +957,13 @@ def _render_sidebar_benchmark_snippet(task_label: str, bench: BenchmarkBundle) -
 
 
 # ==============================================================================
-# 9. LIVE DETECTION TAB (INPUT FORM, RESULTS, CARDS, TABLE, CHARTS)
+# 9. LIVE DETECTION TAB (INPUT SOURCE, FORM, RESULTS, CARDS, TABLE, CHARTS)
 # ==============================================================================
 def render_live_detection_tab(
     gender_bundle: ModelBundle,
     race_bundle: ModelBundle,
 ) -> None:
-    """Render the interactive image upload / camera form and persistent prediction panel."""
+    """Render the interactive image upload / camera workflow and persistent prediction panel."""
     available_modes: List[str] = []
     if gender_bundle.is_available and race_bundle.is_available:
         available_modes = ["Combined (Gender + Race)", "Gender Only", "Race Only"]
@@ -978,7 +987,29 @@ def render_live_detection_tab(
         )
         return
 
-    st.markdown('<div class="section-heading">Detection Controls & Image Input</div>', unsafe_allow_html=True)
+    st.markdown('<div class="section-heading">1. Select Image Input</div>', unsafe_allow_html=True)
+
+    # Keep Image Source outside st.form so switching immediately displays ONLY the matching widget
+    # (prevents mismatched source selection and avoids showing a blank camera box on desktop PCs).
+    image_source = st.radio(
+        "Image Source",
+        options=["Upload Image", "Camera Snapshot"],
+        index=0,
+        horizontal=True,
+        help="Switch between uploading an existing photo or taking a live browser camera snapshot.",
+    )
+
+    chosen_file: Any = None
+    if image_source == "Upload Image":
+        chosen_file = st.file_uploader(
+            "Upload a facial or group image (JPG, JPEG, PNG, WEBP)",
+            type=["jpg", "jpeg", "png", "webp"],
+        )
+    else:
+        st.caption("Allow browser camera access when prompted, take a photo, then click **Run Face Detection** below.")
+        chosen_file = st.camera_input("Capture a photo with your camera")
+
+    st.markdown('<div class="section-heading">2. Detection Controls</div>', unsafe_allow_html=True)
 
     with st.form(key="face_detection_form", clear_on_submit=False):
         col1, col2, col3 = st.columns(3)
@@ -1026,13 +1057,11 @@ def render_live_detection_tab(
                 disabled=not (gender_bundle.is_available and race_bundle.is_available),
                 help="Minimum IoU overlap required to pair a Gender box with a Race box.",
             )
-            image_source = st.radio(
-                "Image Source",
-                options=["Upload Image", "Camera Snapshot"],
-                index=0,
-                horizontal=True,
-                help="Select whether to run detection on the uploaded file or camera photo below.",
-            )
+            if chosen_file is not None:
+                ready_name = getattr(chosen_file, "name", "camera_snapshot.jpg")
+                st.success(f"Input ready: `{ready_name}`")
+            else:
+                st.info(f"Waiting for `{image_source}` input above.")
 
         st.caption(
             f"**Settings note:** Confidence and IoU sliders are adjustable at runtime. "
@@ -1040,36 +1069,23 @@ def render_live_detection_tab(
             "to match the confirmed training and test-set evaluation setup."
         )
 
-        # Render upload widget directly and keep camera capture in an expander so the browser
-        # only requests camera permission when the user explicitly chooses to capture a photo.
-        uploaded_file = st.file_uploader(
-            "Upload a facial or group image (JPG, JPEG, PNG, WEBP)",
-            type=["jpg", "jpeg", "png", "webp"],
-        )
-        with st.expander("📷 Camera Snapshot (open when using 'Camera Snapshot' source)", expanded=False):
-            camera_photo = st.camera_input("Capture a photo with your webcam")
-
         submitted = st.form_submit_button("Run Face Detection", use_container_width=True)
 
     # Process new submission and persist all artifacts in st.session_state.
     if submitted:
-        chosen_file = uploaded_file if image_source == "Upload Image" else camera_photo
         if chosen_file is None:
             if image_source == "Upload Image":
-                st.warning("Please upload an image file before selecting **Run Face Detection**.")
+                st.warning("Please upload an image file above before selecting **Run Face Detection**.")
             else:
-                st.warning(
-                    "Please open **Camera Snapshot** above and capture a photo before "
-                    "selecting **Run Face Detection**."
-                )
+                st.warning("Please capture a photo using **Take Photo** above before selecting **Run Face Detection**.")
         else:
             raw_bytes = chosen_file.getvalue()
-            image_rgb, decode_err = decode_uploaded_image(raw_bytes)
-            if decode_err is not None or image_rgb is None:
+            image_rgb, orig_dims, decode_err = decode_uploaded_image(raw_bytes)
+            if decode_err is not None or image_rgb is None or orig_dims is None:
                 st.error(decode_err or "Failed to read the provided image.")
             else:
                 try:
-                    with st.spinner("Running RT-DETR-L face detection..."):
+                    with st.spinner("Running RT-DETR-L face detection (this may take a few seconds on CPU)..."):
                         run_output = run_detection_pipeline(
                             image_rgb=image_rgb,
                             mode=detection_mode,
@@ -1079,17 +1095,20 @@ def render_live_detection_tab(
                             race_conf=race_conf,
                             iou_threshold=iou_threshold,
                         )
-                    annotated_rgb = annotate_image(
-                        image_rgb=image_rgb,
-                        detections=run_output["fused_detections"],
-                        show_conf=show_conf,
-                    )
+                        annotated_rgb = annotate_image(
+                            image_rgb=image_rgb,
+                            detections=run_output["fused_detections"],
+                            show_conf=show_conf,
+                        )
+                        annotated_png = encode_png_bytes(annotated_rgb)
+
                     st.session_state["last_prediction"] = {
                         "source_name": getattr(chosen_file, "name", "camera_snapshot.png"),
                         "image_source": image_source,
+                        "orig_dims": orig_dims,
                         "original_rgb": image_rgb,
                         "annotated_rgb": annotated_rgb,
-                        "annotated_png": encode_png_bytes(annotated_rgb),
+                        "annotated_png": annotated_png,
                         "mode": detection_mode,
                         "show_conf": show_conf,
                         "gender_conf": gender_conf,
@@ -1097,6 +1116,7 @@ def render_live_detection_tab(
                         "iou_threshold": iou_threshold,
                         **run_output,
                     }
+                    gc.collect()
                 except Exception as exc:  # noqa: BLE001
                     st.error(f"Inference error: {exc}")
 
@@ -1120,7 +1140,8 @@ def _render_prediction_results(
     """Display summary cards, annotated visuals, technical expander, table, and charts."""
     fused: List[FusedFaceDetection] = result["fused_detections"]
     mode: str = result["mode"]
-    orig_h, orig_w = result["original_rgb"].shape[:2]
+    work_h, work_w = result["original_rgb"].shape[:2]
+    orig_w, orig_h = result.get("orig_dims", (work_w, work_h))
 
     st.markdown('<div class="section-heading">Prediction Result</div>', unsafe_allow_html=True)
 
@@ -1224,7 +1245,7 @@ def _render_prediction_results(
     with img_col1:
         st.image(
             result["original_rgb"],
-            caption=f"Original Image ({orig_w} × {orig_h} px)",
+            caption=f"Input Image ({work_w} × {work_h} px)",
             use_container_width=True,
         )
     with img_col2:
@@ -1247,10 +1268,15 @@ def _render_prediction_results(
         mime="image/png",
     )
 
-    # 3. Expandable technical inspection panel (Section 6)
+    # 3. Expandable technical inspection panel
+    res_detail = (
+        f"`{orig_w} × {orig_h}` px (downscaled to `{work_w} × {work_h}` px for memory-safe rendering)"
+        if (orig_w, orig_h) != (work_w, work_h)
+        else f"`{work_w} × {work_h}` px (RGB)"
+    )
     with st.expander("How the inputs and detections are processed", expanded=False):
         st.markdown(
-            f"- **Original Image Resolution:** `{orig_w} × {orig_h}` pixels (RGB)\n"
+            f"- **Uploaded Image Resolution:** {res_detail}\n"
             f"- **Fixed Inference Image Size:** `{FIXED_IMGSZ} × {FIXED_IMGSZ}` (`imgsz={FIXED_IMGSZ}`)\n"
             f"- **Confirmed Gender Checkpoint `model.names`:** "
             f"`{gender_bundle.class_names if gender_bundle.is_available else 'Unavailable'}`\n"
@@ -1351,10 +1377,8 @@ def _render_single_benchmark_section(
         ),
     )
 
-    # Display full verified table directly from the CSV (no fabricated values).
     st.dataframe(df, use_container_width=True, hide_index=True)
 
-    # Built-in Streamlit bar charts across the four evaluated architectures
     if model_col is not None:
         chart_df = df.set_index(model_col)
 
@@ -1495,101 +1519,12 @@ def render_benchmark_tab(
 
 
 # ==============================================================================
-# 11. OPTIONAL LOCAL LIVE WEBCAM TAB (GRACEFUL CLOUD DEGRADATION)
-# ==============================================================================
-def render_webcam_tab(
-    gender_bundle: ModelBundle,
-    race_bundle: ModelBundle,
-) -> None:
-    """Provide optional OpenCV live webcam streaming for local runs only."""
-    st.markdown('<div class="section-heading">Local Live Webcam Stream (Optional)</div>', unsafe_allow_html=True)
-    st.warning(
-        "**Local execution only:** OpenCV `cv2.VideoCapture` accesses a physical webcam "
-        "attached to the host machine. On **Streamlit Community Cloud** (or headless servers), "
-        "no local camera device is available — please use **Camera Snapshot** inside the "
-        "**Live Face Detection** tab instead."
-    )
-
-    available_modes: List[str] = []
-    if gender_bundle.is_available and race_bundle.is_available:
-        available_modes = ["Combined (Gender + Race)", "Gender Only", "Race Only"]
-    elif gender_bundle.is_available:
-        available_modes = ["Gender Only"]
-    elif race_bundle.is_available:
-        available_modes = ["Race Only"]
-    else:
-        st.error("No trained RT-DETR-L models are loaded; webcam inference is disabled.")
-        return
-
-    wcol1, wcol2, wcol3 = st.columns(3)
-    with wcol1:
-        wc_mode = st.selectbox("Webcam Mode", options=available_modes, key="wc_mode")
-        cam_index = st.number_input("Camera Device Index", min_value=0, max_value=5, value=0, step=1)
-    with wcol2:
-        wc_g_conf = st.slider("Gender Conf", 0.10, 0.90, 0.45, 0.05, key="wc_g_conf")
-        wc_r_conf = st.slider("Race Conf", 0.10, 0.90, 0.35, 0.05, key="wc_r_conf")
-    with wcol3:
-        wc_iou = st.slider("Fusion IoU", 0.10, 0.80, 0.40, 0.05, key="wc_iou")
-        max_frames = st.slider("Max Frames per Session", 20, 300, 100, 10, key="wc_max_frames")
-
-    run_webcam = st.checkbox("Start Local Webcam Stream", value=False, key="wc_run")
-    frame_placeholder = st.empty()
-    stats_placeholder = st.empty()
-
-    if not run_webcam:
-        st.caption("Toggle **Start Local Webcam Stream** above when running locally on a machine with a webcam.")
-        return
-
-    cap = cv2.VideoCapture(int(cam_index))
-    if not cap.isOpened():
-        cap.release()
-        st.error(
-            f"Could not open local camera index `{int(cam_index)}`. "
-            "If you are on Streamlit Community Cloud or have no webcam connected, "
-            "use the **Camera Snapshot** option in the Live Face Detection tab."
-        )
-        return
-
-    try:
-        for frame_idx in range(int(max_frames)):
-            if not st.session_state.get("wc_run", False):
-                break
-            ok, frame_bgr = cap.read()
-            if not ok or frame_bgr is None:
-                st.warning("Camera stream stopped returning frames.")
-                break
-
-            frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-            out = run_detection_pipeline(
-                image_rgb=frame_rgb,
-                mode=wc_mode,
-                gender_bundle=gender_bundle,
-                race_bundle=race_bundle,
-                gender_conf=wc_g_conf,
-                race_conf=wc_r_conf,
-                iou_threshold=wc_iou,
-            )
-            annotated = annotate_image(frame_rgb, out["fused_detections"], show_conf=True)
-            frame_placeholder.image(annotated, channels="RGB", use_container_width=True)
-            stats_placeholder.caption(
-                f"Frame {frame_idx + 1}/{int(max_frames)} | "
-                f"Faces: {len(out['fused_detections'])} | "
-                f"Latency: {out['total_ms']:.1f} ms ({out['fps']:.1f} FPS)"
-            )
-    except Exception as exc:  # noqa: BLE001
-        st.error(f"Webcam inference stopped due to an error: {exc}")
-    finally:
-        cap.release()
-
-
-# ==============================================================================
-# 12. MAIN APPLICATION ENTRY POINT
+# 11. MAIN APPLICATION ENTRY POINT
 # ==============================================================================
 def main() -> None:
     """Initialize theme, load cached resources, and render the complete dashboard."""
     configure_page()
 
-    # Load trained RT-DETR-L checkpoints (cached across reruns; never falls back to downloads).
     gender_bundle = load_rtdetr_model(
         task_name="Gender",
         candidates=GENDER_MODEL_CANDIDATES,
@@ -1601,7 +1536,6 @@ def main() -> None:
         expected_classes=frozenset(EXPECTED_RACE_CLASSES),
     )
 
-    # Load held-out test-set benchmark CSVs (cached; app stays functional if missing).
     common_required = {
         "Model": ("Model", "Architecture", "model_name"),
         "Params (M)": ("Params (M)", "Params_M", "Parameters (M)", "Params"),
@@ -1618,7 +1552,8 @@ def main() -> None:
             "Max-Min AP50",
             "AP50_Gap",
         ),
-        "Inference (ms)": (
+        "Infer (ms)": (
+            "Infer (ms)",
             "Inference (ms)",
             "Inference_ms",
             "Inference Time (ms)",
@@ -1647,30 +1582,26 @@ def main() -> None:
     gender_bench = load_benchmark_csv("Gender", GENDER_BENCHMARK_CANDIDATES, gender_required)
     race_bench = load_benchmark_csv("Race", RACE_BENCHMARK_CANDIDATES, race_required)
 
-    # Sidebar
     render_sidebar(gender_bundle, race_bundle, gender_bench, race_bench)
 
-    # Header banner
     st.markdown(
         """
         <div class="hero-banner">
             <h1>👤 Human Face Gender &amp; Race Detection</h1>
             <p class="hero-subtitle">AI-Based Object Detection Dashboard Powered by Dual RT-DETR-L Models</p>
             <p class="hero-instruction">
-                Upload a facial or group image (or capture a photo), adjust the detection settings,
-                and select <strong>Run Face Detection</strong>.
+                Select an image source, adjust the detection settings,
+                and click <strong>Run Face Detection</strong>.
             </p>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    # Main tabs
-    tab_live, tab_bench, tab_webcam = st.tabs(
+    tab_live, tab_bench = st.tabs(
         [
             "🔍 Live Face Detection",
             "📊 Benchmark & Fairness Comparison",
-            "🎥 Local Live Webcam",
         ]
     )
 
@@ -1680,16 +1611,11 @@ def main() -> None:
     with tab_bench:
         render_benchmark_tab(gender_bench, race_bench)
 
-    with tab_webcam:
-        render_webcam_tab(gender_bundle, race_bundle)
-
-    # Educational & Ethical Disclaimer (Section 12)
     st.markdown(
         f'<div class="disclaimer-box"><strong>Educational &amp; Ethical Disclaimer:</strong> {DISCLAIMER_TEXT}</div>',
         unsafe_allow_html=True,
     )
 
-    # Footer (Section 13)
     st.markdown(
         """
         <div class="footer-box">
