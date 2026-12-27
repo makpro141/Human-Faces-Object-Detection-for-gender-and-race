@@ -429,9 +429,13 @@ def find_column(df: pd.DataFrame, aliases: Sequence[str]) -> Optional[str]:
         if hit is not None:
             return hit
     return None
-
-
+   
 @st.cache_data(show_spinner=False)
+def _read_csv_cached(path_str: str) -> pd.DataFrame:
+    """Cache raw CSV loading as a standard pandas DataFrame (100% pickle-safe)."""
+    return pd.read_csv(path_str)
+
+
 def load_benchmark_csv(
     task_name: str,
     candidates: Tuple[str, ...],
@@ -450,7 +454,7 @@ def load_benchmark_csv(
         )
 
     try:
-        df = pd.read_csv(csv_path)
+        df = _read_csv_cached(str(csv_path)).copy()
     except Exception as exc:  # noqa: BLE001
         return BenchmarkBundle(
             task_name=task_name,
